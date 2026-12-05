@@ -16,6 +16,7 @@ import re
 import struct
 import threading
 import time
+import traceback
 import wave
 from collections import deque
 from datetime import datetime
@@ -27,6 +28,7 @@ import aiohttp
 from aiohttp import WSMsgType, web
 
 from avatar_sink import AvatarSink
+from convo_log import open_log, NullLog
 
 LOG = logging.getLogger(__name__)
 RATE = 16000
@@ -526,11 +528,28 @@ class MicTurn:
     floor_job: asyncio.Task | None = None
     prosody_job: asyncio.Task | None = None
     read_voiced: int = 0    # voiced samples covered by the last transcript read
+    # --- logging only: identifies the utterance and describes its loudness
+    index: int = 0
+    rms_max: float = 0.0
+    rms_sum: float = 0.0
+    frames: int = 0
+
+    @property
+    def name(self):
+        return f'utt_{self.index:04d}'
+
+    @property
+    def rms_mean(self):
+        return self.rms_sum / self.frames if self.frames else 0.0
 
 
 class Connection:
     def __init__(self, demo, ws):
         self.demo, self.ws = demo, ws
+        # The tests build a Connection from bare namespaces; a missing log must not fail.
+        self.log = getattr(demo, 'log', None) or NullLog()
+        self.utterances = 0        # microphone utterances seen in this session
+        self.mic_wav = None        # file name of the last saved utterance audio
         self.history = deque(maxlen=6)
         self.epoch, self.reply = 0, None
         self.pre = deque(maxlen=6)
@@ -562,8 +581,10 @@ class Connection:
                 await coro
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 LOG.exception('Live demo task failed')
+                self.log.event('ERROR', repr(exc)[:400],
+                               traceback=traceback.format_exc()[-2000:])
                 await self.send('error', message='A live worker failed. Check the server log.')
         task = asyncio.create_task(observe())
         self.finishing.add(task)
@@ -574,6 +595,11 @@ class Connection:
         r = self.reply
         if not r:
             return
+        unheard = [r.chunks[k] for k in sorted(r.chunks) if k not in r.heard]
+        self.log.event('CANCEL', f'cut reply to {r.text!r}', epoch=r.epoch, reason=reason,
+                       clauses_sent=len(r.chunks), clauses_heard=len(r.heard),
+                       generated=r.generated, heard_text=r.played,
+                       unheard_text=' '.join(unheard) or None)
         if r.playing:
             self.recent_playback = (time.monotonic(), r)
         r.cancelled.set()
@@ -585,10 +611,11 @@ class Connection:
         await self.send('cancel', epoch=r.epoch, reason=reason)
         await self.send('state', state='listening')
 
-    async def begin(self, text, words=(), *, reason='new request'):
+    async def begin(self, text, words=(), *, reason='new request', source='unknown'):
         await self.cancel(reason)
         self.epoch += 1
         r = self.reply = Reply(self.epoch, text)
+        self.log.event('USER', text, epoch=r.epoch, source=source, words=len(words))
         await self.send('state', state='thinking', epoch=r.epoch)
         events = [{'text': w['w'], 'vec': w.get('vec_b64')} for w in words]
         r.task = self.spawn(self.generate(r, events or [{'text': text}]))
@@ -609,9 +636,16 @@ class Connection:
         history = self.history_messages()
         available = tools_for_turn(self.demo.brain.tools, r.text, history)
         try:
-            search_query = requested_search(r.text, history)
+            raw_query = requested_search(r.text, history)
+            search_query = raw_query
             if search_query and (needs_live_data(r.text) or needs_live_data(search_query)):
                 search_query = live_query(search_query, datetime.now().astimezone().date())
+            offered = [t['function']['name'] for t in available]
+            self.log.event('ROUTE', r.text, epoch=r.epoch, tools=offered,
+                           live_data=needs_live_data(r.text), raw_query=raw_query,
+                           search_query=search_query,
+                           web_search_configured=bool(getattr(self.demo, 'web_search', None)),
+                           history_turns=len(self.history))
             if search_query and any(t['function']['name'] == 'web_search' for t in available):
                 print(f'[search {r.epoch}] query={search_query!r}', flush=True)
                 call = {'type': 'function', 'function': {'name': 'web_search',
@@ -651,6 +685,12 @@ class Connection:
                         kind, payload = await queue.get()
                         if kind is None:
                             break
+                        if kind == 'trace':
+                            # Thinker internals: prompt, stop reason, raw output. Never
+                            # forwarded to the browser, only written to the log.
+                            self.log.event('THINK', payload.pop('raw', ''), epoch=r.epoch,
+                                           attempt=attempt, **payload)
+                            continue
                         if kind == 'sentence':
                             text = payload['text']
                             # The thinker already cuts a LEAD_WORDS lead-in; this catches a
@@ -708,10 +748,24 @@ class Connection:
 
         async def run(call):
             f = call['function']
+            t0 = time.monotonic()
+            self.log.event('TOOL', f"{f['name']} called", epoch=r.epoch, args=f['arguments'])
             if f['name'] == 'web_search' and self.demo.web_search:
-                return await self.demo.web_search(f['arguments']['query'])
-            await asyncio.sleep(self.demo.tool_delay)
-            return demo_tool(call)
+                result = await self.demo.web_search(f['arguments']['query'])
+            else:
+                await asyncio.sleep(self.demo.tool_delay)
+                result = demo_tool(call)
+            # A tool result is arbitrary data, so it is nested rather than spread into
+            # the event fields, where a key like "ms" would collide.
+            summary = dict(result) if isinstance(result, dict) else {'result': result}
+            sources = summary.pop('results', None)
+            self.log.event('TOOL', f"{f['name']} returned", epoch=r.epoch,
+                           ms=round((time.monotonic() - t0) * 1000),
+                           status=summary.get('status'), result=summary,
+                           sources=[{'title': s.get('title'), 'url': s.get('url'),
+                                     'excerpt': s.get('excerpt')} for s in sources]
+                           if isinstance(sources, list) else None)
+            return result
 
         results = await asyncio.gather(*(run(c) for c in calls))
         # If user audio is being resolved, do not let an old result race it.
@@ -735,6 +789,8 @@ class Connection:
         print(f'[complete {r.epoch}] audio done sentences={len(r.chunks)} heard={len(r.heard)}', flush=True)
         if self.reply is r:
             r.generated = True
+            self.log.event('AIDEN', ' '.join(public), epoch=r.epoch,
+                           clauses=len(r.chunks), heard=len(r.heard), user=r.text)
             await self.send('reply', text=' '.join(public), epoch=r.epoch)
             # The avatar keeps emitting frames after the text is done; the UI must
             # not wait for the frame clock to accept input again.
@@ -778,6 +834,9 @@ class Connection:
             for text, audio in zip(batch, audios):
                 seq = len(r.chunks) + 1
                 r.chunks[seq] = text
+                self.log.event('TTS', text, epoch=r.epoch, seq=seq,
+                               dur_s=audio.get('dur'), ms=result.get('ms'),
+                               rtf=result.get('rtf'))
                 if self.demo.avatar:
                     await self.demo.avatar.speak_wav(audio['audio_b64'], r.epoch, seq)
                 else:
@@ -821,7 +880,8 @@ class Connection:
         if not 0 < len(pcm) <= 8192 or len(pcm) % 2:
             return
         x = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
-        voiced = np.sqrt(np.mean(x * x)) > 360
+        rms = float(np.sqrt(np.mean(x * x)))
+        voiced = rms > 360
         if not self.pcm and not voiced:
             self.pre.append(pcm)
             return
@@ -829,10 +889,18 @@ class Connection:
             self.pcm.extend(b''.join(self.pre))
             self.pre.clear()
             at = time.monotonic()
-            self.mic = MicTurn(at, self.overlap_at(at))
+            self.utterances += 1
+            overlap = self.overlap_at(at)
+            self.mic = MicTurn(at, overlap, index=self.utterances)
             self.input_clear.clear()
+            self.log.event('MIC', f'{self.mic.name} onset', rms=round(rms),
+                           overlap_epoch=overlap.epoch if overlap else None,
+                           aiden_speaking=bool(overlap))
         mic = self.mic
         assert mic is not None
+        mic.frames += 1
+        mic.rms_sum += rms
+        mic.rms_max = max(mic.rms_max, rms)
         self.pcm.extend(pcm)
         self.voiced += len(x) if voiced else 0
         self.quiet = 0 if voiced else self.quiet + len(x)
@@ -883,8 +951,12 @@ class Connection:
         text = res.get('text', '')
         if self.mic is not mic or self.reply is not r:
             return
-        stop = bool(text) and should_interrupt(text, mic.prosody_control) \
-            and not self._looks_like_echo(text, r)
+        echo = bool(text) and self._looks_like_echo(text, r)
+        stop = bool(text) and should_interrupt(text, mic.prosody_control) and not echo
+        self.log.event('PROBE', text or '(empty)', utt=mic.name, epoch=r.epoch,
+                       prosody=mic.prosody_control, echo=echo, stop=stop,
+                       asr_ms=round((time.monotonic() - t0) * 1000),
+                       onset_ms=round((time.monotonic() - mic.onset_at) * 1000))
         print(f'[floor {r.epoch}] partial={text!r} prosody={mic.prosody_control} '
               f'asr={(time.monotonic() - t0) * 1000:.0f}ms '
               f'onset+{(time.monotonic() - mic.onset_at) * 1000:.0f}ms stop={stop}', flush=True)
@@ -906,6 +978,8 @@ class Connection:
         ctrl, _ = await asyncio.to_thread(self.demo.brain.decide,
                                           Prompt([{'vec': v}], played=r.played))
         print(f'[floor {r.epoch}] prosody={ctrl} {(time.monotonic() - t0) * 1000:.0f}ms', flush=True)
+        self.log.event('PROSODY', ctrl, utt=mic.name, epoch=r.epoch,
+                       ms=round((time.monotonic() - t0) * 1000))
         if self.mic is not mic or self.reply is not r or ctrl == mic.prosody_control:
             return
         mic.prosody_control = ctrl
@@ -914,10 +988,21 @@ class Connection:
 
     def endpoint(self):
         pcm, mic, voice = bytes(self.pcm), self.mic, self.voiced
+        reason = 'silence' if self.quiet >= int(.56 * RATE) else 'max length'
         self.pcm.clear()
         self.voiced = self.quiet = 0
         self.mic = None
-        if mic is not None and voice >= .11 * RATE:
+        accepted = mic is not None and voice >= .11 * RATE
+        if mic is not None:
+            self.mic_wav = self.log.wav(mic.name, pcm)
+            self.log.event('MIC', f'{mic.name} end',
+                           dur_s=round(len(pcm) / 2 / RATE, 2),
+                           voiced_s=round(voice / RATE, 2),
+                           rms_max=round(mic.rms_max), rms_mean=round(mic.rms_mean),
+                           reason=reason, accepted=accepted,
+                           overlap_epoch=mic.overlap.epoch if mic.overlap else None,
+                           wav=self.mic_wav)
+        if accepted:
             task = self.spawn(self.transcribe(pcm, mic, self.asr_revision))
             self.input_jobs.add(task)
             task.add_done_callback(self.input_done)
@@ -954,14 +1039,31 @@ class Connection:
                 return
             res = await self.demo.input.call(audio_payload(pcm, 'asr'))
             text = res['text'].strip()
+            segments = res.get('segments') or []
+            self.log.event('ASR', text or '(empty)', utt=mic.name,
+                           ms=res.get('ms'), words=len(res.get('words') or []),
+                           no_speech=max((s.get('no_speech_prob') for s in segments),
+                                         default=None),
+                           avg_logprob=min((s.get('avg_logprob') for s in segments),
+                                           default=None),
+                           compression=max((s.get('compression_ratio') for s in segments),
+                                           default=None),
+                           overlap_epoch=mic.overlap.epoch if mic.overlap else None,
+                           wav=self.mic_wav)
             if not text or revision != self.asr_revision:
+                self.log.event('DROP', text or '(empty)', utt=mic.name,
+                               why='empty transcript' if not text else 'superseded')
                 return
             overlap = mic.overlap
             if overlap and self._looks_like_echo(text, overlap):
+                self.log.event('ROUTE', text, utt=mic.name, decision='ignored',
+                               why='echo of own speech', epoch=overlap.epoch)
                 await self.send('floor', control='<|continue|>', source='echo of own speech',
                                 text=text, epoch=overlap.epoch)
                 return
             if overlap and is_backchannel(text):
+                self.log.event('ROUTE', text, utt=mic.name, decision='ignored',
+                               why='backchannel', epoch=overlap.epoch)
                 await self.send('floor', control='<|continue|>', source='acknowledgment only',
                                 epoch=overlap.epoch, prosody_control=mic.prosody_control,
                                 ms=round((time.monotonic()-mic.onset_at)*1000), asr_ms=res.get('ms'))
@@ -970,7 +1072,10 @@ class Connection:
             held, self.fragment = self.fragment, None
             if held and time.monotonic() - held['t'] <= FRAGMENT_MAX:
                 text, words = f"{held['text']} {text}", held['words'] + words
+                self.log.event('JOIN', text, utt=mic.name, held=held['text'])
             if is_fragment(text):
+                self.log.event('ROUTE', text, utt=mic.name, decision='held fragment',
+                               why='filler only, waiting for the rest')
                 if overlap and self.reply is overlap:
                     await self.cancel('voice interruption')   # "wait," still stops him at once
                 frag = self.fragment = {'text': text, 'words': words, 't': time.monotonic()}
@@ -978,15 +1083,22 @@ class Connection:
                 self.spawn(self.flush_fragment(frag))
                 return
             if overlap and STOP_REQUEST.fullmatch(utterance_text(text)):
+                self.log.event('ROUTE', text, utt=mic.name, decision='stop request',
+                               epoch=overlap.epoch)
                 if self.reply is overlap:
                     await self.cancel('voice stop request')
                 return
-            if overlap and self.reply is overlap:
+            interrupts = bool(overlap and self.reply is overlap)
+            self.log.event('ROUTE', text, utt=mic.name,
+                           decision='interrupts Aiden' if interrupts else 'new turn',
+                           epoch=overlap.epoch if overlap else None,
+                           prosody=mic.prosody_control)
+            if interrupts:
                 await self.send('floor', control='<|yield|>', source='finalized spoken request',
                                 epoch=overlap.epoch, prosody_control=mic.prosody_control,
                                 ms=round((time.monotonic()-mic.onset_at)*1000))
             await self.send('user', text=text, asr_ms=res.get('ms'))
-            await self.begin(text, words,
+            await self.begin(text, words, source=f'voice {mic.name}',
                              reason='voice interruption' if overlap else 'new request')
 
     async def flush_fragment(self, frag):
@@ -995,9 +1107,12 @@ class Connection:
         if self.fragment is not frag or self.mic is not None or self.input_jobs:
             return   # consumed, or the user is still talking (that transcript will join it)
         self.fragment = None
-        if ANSWER_WORDS.intersection(utterance_text(frag['text']).split()):
+        answers = bool(ANSWER_WORDS.intersection(utterance_text(frag['text']).split()))
+        self.log.event('ROUTE', frag['text'], decision='new turn' if answers else 'dropped',
+                       why='held fragment expired')
+        if answers:
             await self.send('user', text=frag['text'])
-            await self.begin(frag['text'], frag['words'])
+            await self.begin(frag['text'], frag['words'], source='fragment')
 
     async def message(self, data):
         kind = data.get('type')
@@ -1011,19 +1126,26 @@ class Connection:
             self.voiced = self.quiet = 0
             self.input_done(None)
         if kind == 'stop':
+            self.log.event('CLIENT', 'stop button')
             await self.cancel('Stop button')
         elif kind == 'text' and isinstance(data.get('text'), str):
             text = data['text'][:1500].strip()
             if text:
-                await self.begin(text)
+                await self.begin(text, source='typed')
+        elif kind == 'client':
+            # Browser-side breadcrumbs (mic on/off, tab hidden, audio errors). Logged only.
+            self.log.event('CLIENT', str(data.get('event') or '')[:200],
+                           detail=str(data.get('detail') or '')[:400] or None)
         elif kind in ('playing', 'played') and r and data.get('epoch') == r.epoch:
             seq = data.get('seq')
             if type(seq) is int and seq in r.chunks:
                 if kind == 'playing':
                     r.playing.add(seq)
+                    self.log.event('PLAY', r.chunks[seq], epoch=r.epoch, seq=seq, state='playing')
                     if self.mic and not self.mic.overlap:
                         self.mic.overlap = r
                 elif seq not in r.heard:
+                    self.log.event('PLAY', r.chunks[seq], epoch=r.epoch, seq=seq, state='played')
                     r.playing.discard(seq)
                     r.heard[seq] = r.chunks[seq]
                     self.recent_playback = (time.monotonic(), r)
@@ -1036,6 +1158,7 @@ class Demo:
                  web_search=None, avatar_origin=None):
         self.page, self.ckpt, self.tool_delay = page, ckpt, tool_delay
         self.connection = None
+        self.log = NullLog()           # replaced by a per-session log in ws()
         self.public_origin = public_origin
         self.access_code = access_code
         self.web_search = web_search
@@ -1100,6 +1223,15 @@ class Demo:
         if self.connection:
             raise web.HTTPServiceUnavailable(text='Aiden already has an active demo session.')
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16384)
+        self.log = open_log()
+        brain_info = dict(getattr(getattr(self, 'brain', None), 'info', {}) or {})
+        self.log.event('SESSION', 'opened',
+                       user_agent=request.headers.get('User-Agent', '')[:200],
+                       web_search=bool(self.web_search), avatar=bool(self.avatar),
+                       lead_words=LEAD_WORDS, tts_ahead=AHEAD_CLAUSES,
+                       thinker_yield=THINKER_YIELD, brain=brain_info)
+        if getattr(self.log, 'text_path', None):
+            print(f'CONVO_LOG {self.log.text_path}', flush=True)
         conn = self.connection = Connection(self, ws)
         try:
             await ws.prepare(request)
@@ -1132,5 +1264,7 @@ class Demo:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            self.log.close(turns=conn.epoch, utterances=conn.utterances)
+            self.log = NullLog()
             self.connection = None
         return ws

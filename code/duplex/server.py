@@ -46,6 +46,7 @@ from stage2_data import CTRL_TOKENS                      # noqa: E402
 from train_stage2 import embed                           # noqa: E402
 from live_session import Demo, LEAD_WORDS, PublicSpeech, needs_live_data  # noqa: E402
 from tavily_search import TavilySearch, WEB_SEARCH         # noqa: E402
+from convo_log import log_prompts                           # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CKPT = os.environ.get('AIDEN_CKPT', str(ROOT / 'checkpoints/stage2_final.pt'))
@@ -291,6 +292,14 @@ class Brain:
             act = int(self.act_head(self.act_norm(hs)).argmax(-1))
             return CTRL_TOKENS[ctrl], act
 
+    def prompt_text(self, sess):
+        """The chat-template text this turn is prompted with (logging/debug only)."""
+        try:
+            ids, _pos, _vecs = self.build(sess)
+            return self.tok.decode(ids, clean_up_tokenization_spaces=False)
+        except Exception as exc:
+            return f'<prompt unavailable: {exc!r}>'
+
     def turn(self, sess, emit, cancelled, pause=None):
         """Decode from a snapshot; release the GPU lock between decode steps.
 
@@ -314,7 +323,8 @@ class Brain:
             prefill_ms = (time.time() - t0) * 1000
             hs = out.hidden_states[-1][0, -1].float()
             ctrl = int(self.ctrl_out(self.ctrl_norm(hs)).argmax(-1))
-            emit('ctrl', control=CTRL_TOKENS[ctrl], prefill_ms=round(prefill_ms, 1))
+            predicted_control = CTRL_TOKENS[ctrl]
+            emit('ctrl', control=predicted_control, prefill_ms=round(prefill_ms, 1))
             # This entry point runs only after an accepted user endpoint or result.
             # Overlap decisions are evaluated independently by decide().
             ctrl = CTRL_TOKENS.index('<|respond|>')
@@ -327,8 +337,14 @@ class Brain:
         tokens, lat, speech = [], [], PublicSpeech(lead_words=LEAD_WORDS)
         raw = ''
         paused = 0.0
+        stop_reason = 'hard_cap_320'
         for i in range(320):
-            if cancelled.is_set() or (i >= MAX_NEW and not speech.in_tool(raw)):
+            if cancelled.is_set():
+                stop_reason = 'cancelled'
+                break
+            if i >= MAX_NEW and not speech.in_tool(raw):
+                # Truncation point: a long answer ends here mid-sentence.
+                stop_reason = f'max_new_{MAX_NEW}'
                 break
             if pause is not None and paused < 20:
                 t3 = time.time()
@@ -337,9 +353,11 @@ class Brain:
                 paused += time.time() - t3
             with self.lock, torch.no_grad():
                 if cancelled.is_set():
+                    stop_reason = 'cancelled'
                     break
                 nxt = logits.argmax(-1, keepdim=True)
                 if int(nxt) == self.eos:
+                    stop_reason = 'eos'
                     break
                 tokens.append(int(nxt))
                 t2 = time.time()
@@ -358,7 +376,15 @@ class Brain:
                  prefill_ms=round(prefill_ms, 1), paused_ms=round(paused * 1000))
             print(f'[thinker] prefill={prefill_ms:.0f}ms ttft={ttft_ms:.0f}ms '
                   f'decode_p50={np.median(lat) if lat else 0:.1f}ms/tok tokens={len(tokens)} '
-                  f'ctx={len(ids)} paused={paused * 1000:.0f}ms', flush=True)
+                  f'ctx={len(ids)} paused={paused * 1000:.0f}ms stop={stop_reason}', flush=True)
+        # Internal trace for the conversation log: raw output (tool markup included),
+        # why decoding stopped, and the exact prompt. Never sent to the browser.
+        emit('trace', raw=raw, stop_reason=stop_reason, tokens=len(tokens),
+             prompt_tokens=len(ids), control=predicted_control,
+             truncated=stop_reason.startswith('max_new') or stop_reason == 'hard_cap_320',
+             tools_offered=[t['function']['name'] for t in
+                            (self.tools if sess.available_tools is None else sess.available_tools)],
+             prompt=self.prompt_text(sess) if log_prompts() else None)
         return raw.strip()
 
 

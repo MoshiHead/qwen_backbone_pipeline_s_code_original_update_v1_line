@@ -285,7 +285,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         async def asr(_):
             return {'text': next(messages)}
 
-        async def begin(text, words, *, reason='voice interruption'):
+        async def begin(text, words, *, reason='voice interruption', source='unknown'):
             await c.cancel(reason)
             out.append({'replacement': text})
 
@@ -447,7 +447,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         c = Connection(SimpleNamespace(input=SimpleNamespace(call=asr)),
                        SimpleNamespace(closed=False, send_json=send))
 
-        async def begin(text, words=(), *, reason='new request'):
+        async def begin(text, words=(), *, reason='new request', source='unknown'):
             await c.cancel(reason)
             begun.append((text, len(words)))
         c.begin = begin

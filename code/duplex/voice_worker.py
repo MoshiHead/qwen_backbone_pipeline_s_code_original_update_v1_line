@@ -234,9 +234,19 @@ def main():
                                           vad_filter=False,
                                           condition_on_previous_text=False,
                                           word_timestamps=op == 'asr')
+                segs = list(segs)
+                # Confidence detail for the conversation log. Whisper invents
+                # "Thank you." / "you" on near-silent audio, and these three numbers
+                # are what separates that from real speech. Reported, never acted on.
+                detail = [{'text': s.text.strip(), 'start': round(float(s.start), 2),
+                           'end': round(float(s.end), 2),
+                           'no_speech_prob': round(float(s.no_speech_prob), 4),
+                           'avg_logprob': round(float(s.avg_logprob), 4),
+                           'compression_ratio': round(float(s.compression_ratio), 3)}
+                          for s in segs]
                 if op == 'partial':
                     text = ' '.join(s.text.strip() for s in segs if s.no_speech_prob < .6)
-                    print(json.dumps({'id': rid, 'text': text,
+                    print(json.dumps({'id': rid, 'text': text, 'segments': detail,
                                       'ms': round((time.time() - t0) * 1000, 1)}), flush=True)
                     continue
                 words, pieces = [], []
@@ -257,6 +267,7 @@ def main():
                         if f1 > f0:
                             wd['vec_b64'] = vector(lat[:, f0:f1])
                 print(json.dumps({'id': rid, 'text': text, 'words': words,
+                                  'segments': detail,
                                   'ms': round((time.time() - t0) * 1000, 1)}), flush=True)
             elif op == 'ping':
                 print(json.dumps({'pong': True}), flush=True)

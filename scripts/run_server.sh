@@ -20,6 +20,11 @@ export AIDEN_VOICE_PYTHON=${AIDEN_VOICE_PYTHON:-"$ROOT/.venv-voice/bin/python"}
 export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-"$ROOT/.cache/triton"}
 mkdir -p "$TRITON_CACHE_DIR"
 
+# Per-session conversation logs (transcript + JSONL + the audio sent to Whisper).
+# AIDEN_LOG=0 switches them off; AIDEN_LOG_AUDIO=0 keeps the WAV copies out.
+export AIDEN_LOG_DIR=${AIDEN_LOG_DIR:-"$ROOT/logs/conversations"}
+mkdir -p "$AIDEN_LOG_DIR"
+
 # Open by default: anyone who can reach HOST:PORT gets the page.
 # Set ACCESS_CODE_FILE=/path/to/code to require a code (the file is created with a
 # random code, 20+ chars, if it does not exist yet).
@@ -43,6 +48,7 @@ fi
 [ -n "${AVATAR_ORIGIN:-}" ] && ARGS+=(--avatar-origin "$AVATAR_ORIGIN")
 
 echo "Aiden on http://$HOST:$PORT"
+echo "conversation logs: $AIDEN_LOG_DIR"
 if [ -n "${ACCESS_CODE_FILE:-}" ]; then
   echo "access code: $(cat "$ACCESS_CODE_FILE")"
 fi

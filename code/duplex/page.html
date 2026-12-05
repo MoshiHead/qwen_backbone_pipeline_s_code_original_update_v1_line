@@ -358,6 +358,8 @@ function setConn(ok,text){const p=$('conn');p.className='pill '+(ok?'ok':'bad');
   $('banner').classList.toggle('on',!ok&&text!=='connecting');}
 function ctx(){if(!ac)ac=new (window.AudioContext||window.webkitAudioContext)({sampleRate:16000});return ac;}
 function send(data){if(ws?.readyState===1)ws.send(JSON.stringify(data));}
+/* Breadcrumb for the server-side conversation log; ignored by the rest of the page. */
+function clientEvent(event,detail){send({type:'client',event:String(event),detail:detail==null?'':String(detail)});}
 function stopAudio(epoch){
   stopped=Math.max(stopped,epoch);
   for(const [s, entry] of sources){if(entry.epoch>stopped)continue;
@@ -404,7 +406,8 @@ function connect(){
   setConn(false,'connecting');
   ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
   ws.binaryType='arraybuffer';
-  ws.onopen=()=>{setConn(true,'connected');setState('listening');logEvent('open',0,'WebSocket connected');};
+  ws.onopen=()=>{setConn(true,'connected');setState('listening');logEvent('open',0,'WebSocket connected');
+    clientEvent('page opened',navigator.userAgent);};
   ws.onclose=ev=>{stopAudio(current);micStream?.getTracks().forEach(t=>t.stop());micStream=null;micNode=null;
     $('mic').textContent='Enable mic';$('mic').className='primary';
     setConn(false,'disconnected');setState('disconnected');
@@ -478,6 +481,7 @@ async function play(m){
   if(r&&r.scheduled>0&&playhead>0&&c.currentTime>playhead){
     const gap=(c.currentTime-playhead)*1000+35;r.gaps++;r.gapMs+=gap;gapCount++;$('gapCount').textContent=gapCount;
     metric('gap',gap);logEvent('gap',m.epoch,`silence of ${Math.round(gap)} ms before clause ${m.seq}: TTS fell behind playback`,{gap},true);
+    clientEvent('playback gap',`${Math.round(gap)} ms before clause ${m.seq} of turn ${m.epoch}`);
   }
   if(r)r.scheduled++;
   const s=c.createBufferSource();s.buffer=ab;s.connect(c.destination);
@@ -516,7 +520,9 @@ async function startMic(){
     src.connect(micNode);micNode.connect(micCtx.destination);
     $('mic').textContent='Mic live';$('mic').className='live';
     logEvent('mic',0,'microphone live · 16 kHz · 512-sample frames');
-  }catch(e){note('Mic blocked: '+e.message,'err');logEvent('error',0,'mic: '+e.message,null,true);}
+    clientEvent('mic enabled','sampleRate '+micCtx.sampleRate+' · AEC/NS/AGC on');
+  }catch(e){note('Mic blocked: '+e.message,'err');logEvent('error',0,'mic: '+e.message,null,true);
+    clientEvent('mic blocked',e.message);}
 }
 
 /* ---------------- system panel ---------------- */
@@ -586,5 +592,7 @@ $('export').onclick=()=>{
   a.download=`aiden-debug-${new Date().toISOString().replace(/[:.]/g,'-')}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
 };
 if(location.hash==='#events')showPane('eventsPane');
+/* A hidden tab throttles timers, which delays the playing/played acknowledgements. */
+document.addEventListener('visibilitychange',()=>clientEvent('tab '+(document.hidden?'hidden':'visible')));
 connect();
 </script></body></html>
