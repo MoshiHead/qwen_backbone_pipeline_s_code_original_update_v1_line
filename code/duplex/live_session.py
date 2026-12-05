@@ -112,6 +112,8 @@ FRESH_EXTRA = re.compile(r'\b(?:stock|share)\s+prices?\b|\bstocks?\b|\bshare\s+p
 FRESH_INFO = re.compile(r'\b(?:latest (?:news|updates?|price|version)|current (?:price|exchange rate|weather)|'
                         r'(?:price|exchange rate|news) (?:now|today)|announced today)\b', re.I)
 REFERENCE = re.compile(r'\b(?:it|that|this|there|its|their|the same|both)\b', re.I)
+# Pointing words that make a search query meaningless on its own ("this company").
+DEICTIC = re.compile(r'\b(?:this|that|these|those|it|its|them|they|their)\b', re.I)
 NO_WEB = re.compile(r"\b(?:(?:do not|don['’]t|no)\s+(?:new\s+)?(?:search|look up|use the web)|"
                     r'without (?:searching|looking it up))\b', re.I)
 
@@ -201,6 +203,31 @@ def is_fragment(text):
     return 0 < len(words) <= 5 and all(w in FILLER for w in words)
 
 
+# Whisper invents a few stock phrases on clicks, breaths and room noise. The v1 run on a
+# RunPod 5090 produced five phantom "Thank you." and one "You" from non-speech sounds;
+# each one either started a reply the user never asked for or cancelled a reply that was
+# about to play. They are real phrases, so a clearly spoken one must still get through:
+# a phantom is only dropped when it is short (a click or breath) or low-confidence.
+# (no_speech_prob was 0.0 on every transcript of that run, so it cannot be used.)
+PHANTOM_PHRASES = frozenset({
+    'you', 'thank you', 'thanks', 'thank you very much', 'thanks for watching',
+    'thank you for watching', 'bye', 'bye bye', 'goodbye'})
+PHANTOM_MAX_VOICED = 0.7      # seconds of voice; real speech in the run had >= 1.1 s
+PHANTOM_MIN_LOGPROB = -0.6    # avg log-prob; the phantoms scored -0.64 to -0.96
+
+
+def is_phantom(text, voiced_s=None, avg_logprob=None):
+    """True for a stock Whisper phrase heard on too little voice or with low confidence.
+
+    `voiced_s` 0/None and `avg_logprob` None mean "unknown" and never count as evidence.
+    """
+    if utterance_text(text) not in PHANTOM_PHRASES:
+        return False
+    short = voiced_s is not None and 0 < voiced_s < PHANTOM_MAX_VOICED
+    unsure = avg_logprob is not None and avg_logprob < PHANTOM_MIN_LOGPROB
+    return short or unsure
+
+
 def should_interrupt(text, control=None):
     """Decide a barge-in from a partial transcript (plus prosody when available).
 
@@ -288,6 +315,14 @@ def requested_search(text, history=()):
         if not query:
             query = next((x['content'] for x in reversed(history)
                           if x['role'] == 'user'), '')
+        elif DEICTIC.search(query):
+            # v1 run: "search online about this company and give me the details on it"
+            # went to Tavily without the company name (it was in the previous message),
+            # and the answer was about "Give Me Lemons Ltd". Name the topic.
+            topic = next((x['content'] for x in reversed(history) if x['role'] == 'user'), '')
+            if topic and not WEB_PREFIX.fullmatch(topic) and not SEARCH_VERB.search(topic):
+                query = (f'{SEARCH_FILLER.sub("", query).strip(" .,:?!") or query}'
+                         f' — topic: {clean_query(topic)[:115]}')
         return query[:256].strip() or None
     bare = SEARCH_IMPERATIVE.match(text)
     if bare:
@@ -530,6 +565,7 @@ class MicTurn:
     read_voiced: int = 0    # voiced samples covered by the last transcript read
     # --- logging only: identifies the utterance and describes its loudness
     index: int = 0
+    voiced_s: float = 0.0     # seconds of voice in the finished utterance (0 = unknown)
     rms_max: float = 0.0
     rms_sum: float = 0.0
     frames: int = 0
@@ -994,6 +1030,7 @@ class Connection:
         self.mic = None
         accepted = mic is not None and voice >= .11 * RATE
         if mic is not None:
+            mic.voiced_s = voice / RATE
             self.mic_wav = self.log.wav(mic.name, pcm)
             self.log.event('MIC', f'{mic.name} end',
                            dur_s=round(len(pcm) / 2 / RATE, 2),
@@ -1055,6 +1092,16 @@ class Connection:
                                why='empty transcript' if not text else 'superseded')
                 return
             overlap = mic.overlap
+            # A stock Whisper phrase on a click or breath must not start or cancel a reply.
+            # Checked before everything else, and only against this utterance's own
+            # confidence: a held "wait," fragment joined below is real speech.
+            if is_phantom(text, mic.voiced_s,
+                          min((s.get('avg_logprob') for s in segments
+                               if s.get('avg_logprob') is not None), default=None)):
+                self.log.event('DROP', text, utt=mic.name, why='phantom phrase',
+                               voiced_s=round(mic.voiced_s, 2),
+                               epoch=overlap.epoch if overlap else None)
+                return
             if overlap and self._looks_like_echo(text, overlap):
                 self.log.event('ROUTE', text, utt=mic.name, decision='ignored',
                                why='echo of own speech', epoch=overlap.epoch)

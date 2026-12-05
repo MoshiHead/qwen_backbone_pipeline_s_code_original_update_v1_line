@@ -117,6 +117,24 @@ class ToolTests(unittest.TestCase):
         tools = TOOLS + [DOCS, WEB_SEARCH]
         self.assertEqual(tools_for_turn(tools, "What's the weather today in Dhaka?"), TOOLS)
 
+    def test_explicit_search_names_the_topic_behind_this_or_it(self):
+        """v1 run: the query was 'about this company and give me the details on it', so
+        Tavily returned 'Give Me Lemons Ltd' instead of the company the user meant."""
+        history = [{'role': 'user', 'content': 'Okay, I am talking about the Luxembourg based '
+                                               'company who make the robots which name is robot bulls.'},
+                   {'role': 'assistant', 'content': 'I am not familiar with it.'}]
+        query = requested_search('so can you search online about this company and give me '
+                                 'the details on it', history)
+        self.assertIn('robot bulls', query)
+        self.assertLessEqual(len(query), 256)
+        # A self-contained request is left alone: no topic from the history is added.
+        eiffel = requested_search('search online about the Eiffel Tower', history)
+        self.assertIn('Eiffel Tower', eiffel)
+        self.assertNotIn('robot bulls', eiffel)
+        self.assertNotIn('topic', eiffel)
+        # Without anything earlier to point at, nothing is invented.
+        self.assertNotIn('topic', requested_search('search online about this company', []))
+
     def test_live_follow_up_repeats_the_search(self):
         history = [{'role': 'user', 'content': "What is the today's dollar rate in Bangladesh?"},
                    {'role': 'assistant', 'content': 'About 124.6 taka.'}]
@@ -465,6 +483,54 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(begun, [])                    # but does not answer "Wait, actually"
         await c.transcribe(b'\x00\x00', MicTurn(time.monotonic(), None), 0)
         self.assertEqual(begun, [('Wait, actually, tell me about Rome instead.', 7)])
+
+    def test_phantom_phrases_from_the_v1_run_are_recognised(self):
+        """Values from the RunPod v1 log. Real speech there had >= 1.1 s of voice and
+        avg_logprob >= -0.56; every phantom was shorter or less confident."""
+        from live_session import is_phantom
+        phantoms = [('Thank you.', 0.16, -0.7149), ('Thank you.', 0.32, -0.6633),
+                    ('Thank you.', 0.16, -0.9614), ('Thank you.', 0.13, -0.7494),
+                    ('Thank you.', 0.54, -0.6448), ('You', 1.79, -0.8838)]
+        for text, voiced, logprob in phantoms:
+            with self.subTest(text=text, voiced=voiced):
+                self.assertTrue(is_phantom(text, voiced, logprob))
+
+    def test_real_speech_is_never_taken_for_a_phantom(self):
+        from live_session import is_phantom
+        # The genuine closing sentence of the run, and a clearly spoken "thank you".
+        self.assertFalse(is_phantom('Oh, thank you. Have a nice day.', 1.86, -0.344))
+        self.assertFalse(is_phantom('Thank you.', 1.2, -0.35))
+        self.assertFalse(is_phantom('who is the inventor of Bitcoin', 0.2, -0.9))
+        # Unknown evidence is never evidence.
+        self.assertFalse(is_phantom('Thank you.', None, None))
+        self.assertFalse(is_phantom('Thank you.', 0, None))
+
+    async def test_phantom_neither_starts_nor_cancels_a_reply(self):
+        """The cut-off bug: 'You' (1 word in 1.8 s of noise) cancelled 'You're very
+        welcome!' before any of it played, then Aiden answered the phantom."""
+        out, begun = [], []
+
+        async def send(data):
+            out.append(data)
+
+        async def asr(_):
+            return {'text': 'Thank you.', 'words': [{'w': 'Thank'}, {'w': 'you.'}],
+                    'segments': [{'avg_logprob': -0.7149, 'no_speech_prob': 0.0}]}
+
+        c = Connection(SimpleNamespace(input=SimpleNamespace(call=asr)),
+                       SimpleNamespace(closed=False, send_json=send))
+
+        async def begin(text, words=(), *, reason='new request', source='unknown'):
+            begun.append(text)
+        c.begin = begin
+        reply = c.reply = Reply(5, 'earlier request')
+        reply.chunks = {1: 'Not yet played'}
+        mic = MicTurn(time.monotonic(), None)
+        mic.voiced_s = 0.16
+        await c.transcribe(b'\x00\x00', mic, 0)
+        self.assertEqual(begun, [])
+        self.assertFalse(reply.cancelled.is_set())
+        self.assertIs(c.reply, reply)
 
     async def test_lone_fragments_after_the_hold(self):
         import live_session
