@@ -103,7 +103,10 @@ SEARCH_FILLER = re.compile(r'^\s*(?:(?:up|around|for|about|on|at|of|the|a|an|'
 QUERY_LEAD = re.compile(
     r'^(?:(?:ok(?:ay)?|now|so|and|hey|please|um+|uh+|well)[,.]?\s+|'
     r'tell\s+me\s+(?:about|of|the)?\s*|what\s+about\s+|how\s+about\s+|'
-    r'(?:do|can|could|would|will)\s+you\s+(?:tell|know|find)\s+|'
+    # v2 run: "Can you tell me what is the closing price of Tesla" was sent to Tavily as
+    # "me what is the actual closing price of tesla": the "you tell" alternative left "me".
+    r'(?:do|can|could|would|will)\s+you\s+(?:(?:please\s+)?(?:tell|give|show|find|get)\s+me|'
+    r'(?:please\s+)?(?:tell|know|find|say|give|show|get))\s+|'
     r'i\s+(?:want|need)\s+to\s+know\s+(?:about\s+)?)+', re.I)
 FRESH_EXTRA = re.compile(r'\b(?:stock|share)\s+prices?\b|\bstocks?\b|\bshare\s+prices?\b|'
                          r'\bexchange\s+rates?\b|\bworld\s+cup\b|\bprice\s+of\b|'
@@ -112,6 +115,13 @@ FRESH_EXTRA = re.compile(r'\b(?:stock|share)\s+prices?\b|\bstocks?\b|\bshare\s+p
 FRESH_INFO = re.compile(r'\b(?:latest (?:news|updates?|price|version)|current (?:price|exchange rate|weather)|'
                         r'(?:price|exchange rate|news) (?:now|today)|announced today)\b', re.I)
 REFERENCE = re.compile(r'\b(?:it|that|this|there|its|their|the same|both)\b', re.I)
+# A follow-up that only changes the date: "but what about December 4th?", "and yesterday?".
+MONTH = (r'(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|'
+         r'sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)')
+DATE_FOLLOWUP = re.compile(
+    rf'\b(?:but\s+|and\s+)?(?:what|how)\s+about\s+(?:the\s+)?(?:{MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?|'
+    rf'\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH}|yesterday|last\s+(?:week|month|year|friday|monday)|'
+    r'the\s+(?:day|week|month)\s+before|tomorrow)\b', re.I)
 # Pointing words that make a search query meaningless on its own ("this company").
 DEICTIC = re.compile(r'\b(?:this|that|these|those|it|its|them|they|their)\b', re.I)
 NO_WEB = re.compile(r"\b(?:(?:do not|don['’]t|no)\s+(?:new\s+)?(?:search|look up|use the web)|"
@@ -332,6 +342,18 @@ def requested_search(text, history=()):
             if query:
                 return clean_query(query)
     previous = next((m['content'] for m in reversed(history) if m['role'] == 'user'), '')
+    date_part = DATE_FOLLOWUP.search(text)
+    if date_part and previous and not WEATHER.search(text):
+        # v2 run: after a Tesla price search, "give me the price of December 3rd but what
+        # about December 4th?" went to Tavily without "Tesla" and returned Bitcoin 2023 and an
+        # art auction. A follow-up that only changes the date keeps the earlier search topic.
+        cut = max(i for i, m in enumerate(history) if m['role'] == 'user')   # drop `previous` onward
+        earlier = requested_search(previous, list(history)[:cut])
+        if earlier:
+            topic = live_head(earlier.partition(' — topic: ')[0])
+            when = re.sub(r'^(?:but\s+|and\s+)?(?:what|how)\s+about\s+(?:the\s+)?', '',
+                          date_part.group(0), flags=re.I)
+            return f'{when} — topic: {topic[:115]}'[:256].strip()
     if FRESH_EXTRA.search(text) or FRESH_INFO.search(text) or needs_live_data(text):
         # "Now tell me about stocks." is a request for current facts but carries no
         # URL-shaped query, so it still needs the pronoun/topic resolution below.
@@ -753,7 +775,15 @@ class Connection:
                     calls = tool_calls(raw, available)
                 except ValueError as exc:
                     await self.send('error', message=str(exc))
-                    message = 'I couldn’t complete that lookup. Could you rephrase the request?'
+                    # v2 run: after the one allowed web search the model asked for a second
+                    # one (the first returned the wrong topic) and the user was told to
+                    # "rephrase" a request that was fine. Say what actually happened.
+                    message = ('The search didn’t turn up a clear answer for that. '
+                               'Could you tell me a bit more about what you want to know?'
+                               if any(m.get('role') == 'tool' for m in r.messages) else
+                               'I couldn’t complete that lookup. Could you rephrase the request?')
+                    self.log.event('ROUTE', str(exc), epoch=r.epoch, decision='tool call rejected',
+                                   searched_already=any(m.get('role') == 'tool' for m in r.messages))
                     public.append(message)
                     r.speech.put_nowait(message)
                     break
@@ -1086,10 +1116,14 @@ class Connection:
                            compression=max((s.get('compression_ratio') for s in segments),
                                            default=None),
                            overlap_epoch=mic.overlap.epoch if mic.overlap else None,
-                           wav=self.mic_wav)
+                           vad=res.get('vad'), wav=self.mic_wav)
             if not text or revision != self.asr_revision:
+                vad = res.get('vad') or {}
+                gated = bool(vad) and not vad.get('speech', True)
                 self.log.event('DROP', text or '(empty)', utt=mic.name,
-                               why='empty transcript' if not text else 'superseded')
+                               why=('no speech (vad gate)' if gated else
+                                    'empty transcript' if not text else 'superseded'),
+                               voiced_s=round(mic.voiced_s, 2), vad=vad or None)
                 return
             overlap = mic.overlap
             # A stock Whisper phrase on a click or breath must not start or cancel a reply.

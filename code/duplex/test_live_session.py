@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 from live_session import (Connection, MicTurn, PLAYBACK_TAIL, PublicSpeech, Reply,
-                          confirms_interruption, demo_tool, is_backchannel, lead_cut,
+                          clean_query, confirms_interruption, demo_tool, is_backchannel, lead_cut,
                           requested_search, should_interrupt, split_lead, tool_calls,
                           tools_for_turn)
 from tavily_search import WEB_SEARCH, plain
@@ -134,6 +134,41 @@ class ToolTests(unittest.TestCase):
         self.assertNotIn('topic', eiffel)
         # Without anything earlier to point at, nothing is invented.
         self.assertNotIn('topic', requested_search('search online about this company', []))
+
+    def test_tell_me_scaffolding_is_fully_removed_from_the_query(self):
+        """v2 run: Tavily got 'me what is the actual closing price of tesla'."""
+        for text, want in (
+                ('can you tell me what is the actual closing price of tesla',
+                 'what is the actual closing price of tesla'),
+                ('Can you tell me what is the December 4th closing price of Tesla?',
+                 'what is the December 4th closing price of Tesla'),
+                ('could you give me the price of gold today', 'the price of gold today'),
+                ('can you say who is the founder of Samsung', 'who is the founder of Samsung')):
+            with self.subTest(text=text):
+                self.assertEqual(clean_query(text), want)
+        for text in ('can you tell me what is the actual closing price of tesla',
+                     'Can you tell me what is the December 4th closing price of Tesla?'):
+            self.assertFalse(requested_search(text).lower().startswith('me '))
+
+    def test_date_only_follow_up_keeps_the_search_topic(self):
+        """v2 run: 'but what about December 4th?' lost 'Tesla' and Tavily returned Bitcoin
+        2023 and an art auction."""
+        history = [
+            {'role': 'user', 'content': 'can you tell me what is the actual closing price of tesla'},
+            {'role': 'assistant', 'content': 'The closing price for Tesla on December 3 was 424.76.'}]
+        query = requested_search('So you give me the price of December 3rd but what about '
+                                 'December 4th?', history)
+        self.assertIn('tesla', query.lower())
+        self.assertIn('December 4th', query)
+        self.assertNotIn('give me', query)
+        self.assertIn('tesla', requested_search('and what about yesterday?', history).lower())
+        # No earlier search topic: nothing is invented, and a normal question is unaffected.
+        self.assertIsNone(requested_search('what about December 4th?',
+                                           [{'role': 'user', 'content': 'hello there'}]))
+        self.assertIsNone(requested_search('what is the capital of France?', history))
+        # A new date WITH its own subject is a new question, not a follow-up.
+        own = requested_search('what about the price of gold on December 4th', history)
+        self.assertNotIn('tesla', (own or '').lower())
 
     def test_live_follow_up_repeats_the_search(self):
         history = [{'role': 'user', 'content': "What is the today's dollar rate in Bangladesh?"},

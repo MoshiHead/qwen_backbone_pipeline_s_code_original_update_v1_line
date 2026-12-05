@@ -100,6 +100,8 @@ def main():
     t0 = time.time()
     requests = Requests()
     fast_report = None
+    gate = None            # neural speech gate, loaded by the input lane only
+    gate_status = 'not used'
     Cancelled = type('NeverRaised', (Exception,), {})  # replaced in the TTS lane
     if args.lane == 'tts':
         from qwen_tts import Qwen3TTSModel
@@ -166,9 +168,13 @@ def main():
         silence = np.zeros(8000, dtype=np.float32)
         list(asr.transcribe(silence, beam_size=1, language='en', word_timestamps=True)[0])
         prosody(silence)
+        import speech_gate
+        gate, gate_status = speech_gate.load()
     ready = {'ready': True, 'lane': args.lane, 'warm_s': round(time.time() - t0, 2)}
     if fast_report is not None:
         ready['tts_fast'] = fast_report.get('mode')
+    if args.lane == 'input':
+        ready['speech_gate'] = gate_status
     print(json.dumps(ready), flush=True)
 
     def vector(lat):
@@ -230,6 +236,16 @@ def main():
                     print(json.dumps({'id': rid, 'vec': vector(lat) if lat.shape[1] else None}),
                           flush=True)
                     continue
+                gate_info = None
+                if op == 'asr' and gate is not None:
+                    # Final transcripts create turns, so check for speech before Whisper
+                    # sees the audio: on a click or a tone it invents a word instead.
+                    gate_info = gate.check(mono)
+                    if not gate_info['speech']:
+                        print(json.dumps({'id': rid, 'text': '', 'words': [], 'segments': [],
+                                          'vad': gate_info, 'ms': round((time.time() - t0) * 1000, 1)}),
+                              flush=True)
+                        continue
                 segs, _ = asr.transcribe(mono, beam_size=1, language='en',
                                           vad_filter=False,
                                           condition_on_previous_text=False,
@@ -267,7 +283,7 @@ def main():
                         if f1 > f0:
                             wd['vec_b64'] = vector(lat[:, f0:f1])
                 print(json.dumps({'id': rid, 'text': text, 'words': words,
-                                  'segments': detail,
+                                  'segments': detail, 'vad': gate_info,
                                   'ms': round((time.time() - t0) * 1000, 1)}), flush=True)
             elif op == 'ping':
                 print(json.dumps({'pong': True}), flush=True)
